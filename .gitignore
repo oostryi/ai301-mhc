@@ -1,0 +1,16 @@
+# private notes and the paper itself (not ours to publish)
+CONTEXT.md
+*.pdf
+
+# data and training outputs
+data/
+checkpoints/
+wandb/
+lightning_logs/
+*.ckpt
+
+# Python / Jupyter / OS
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
