@@ -6,6 +6,7 @@ Sources, in this order (see PLAN.md):
   3. ResNet paper (He et al. 2016) for the CIFAR data setup
 """
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_score
@@ -166,3 +167,141 @@ def amax_gain(matrix):
     # same for the columns
     backward_gain = matrix.sum(dim=0).abs().max()
     return forward_gain.item(), backward_gain.item()
+
+
+# ---------------------------------------------------------------- model
+
+class HyperConnection(nn.Module):
+    """The connection around one block, in one of three modes: "residual", "hc" or "mhc".
+
+    It holds the learnable numbers b_pre (n), b_post (n), b_res (n x n) and applies
+        block input :  x_in = sum_k H_pre[k] * x_k
+        new stream i:  x_i' = sum_j H_res[i, j] * x_j + H_post[i] * F(x_in)
+    With n = 1 and every H = 1 this is the plain residual x' = x + F(x).
+    """
+
+    def __init__(self, mode, n_streams, layer_index):
+        super().__init__()
+        self.mode = mode
+        # HC Eq. 14: layer l reads from stream (l mod n) at the start
+        chosen = layer_index % n_streams
+
+        if mode == "residual":
+            # fixed numbers, not learned: H_pre = H_post = H_res = 1 (n must be 1)
+            self.register_buffer("b_pre", torch.ones(1))
+            self.register_buffer("b_post", torch.ones(1))
+            self.register_buffer("b_res", torch.ones(1, 1))
+        elif mode == "hc":
+            # HC Eq. 14: H_pre one-hot, H_post all ones, H_res identity
+            b_pre = torch.zeros(n_streams)
+            b_pre[chosen] = 1.0
+            self.b_pre = nn.Parameter(b_pre)
+            self.b_post = nn.Parameter(torch.ones(n_streams))
+            self.b_res = nn.Parameter(torch.eye(n_streams))
+        elif mode == "mhc":
+            # as close to HC's start as sigmoid / Sinkhorn allow (our choice: +-4)
+            b_pre = torch.full((n_streams,), -4.0)
+            b_pre[chosen] = 4.0                                  # sigmoid: 0.98 on the chosen stream, 0.02 elsewhere
+            self.b_pre = nn.Parameter(b_pre)
+            self.b_post = nn.Parameter(torch.zeros(n_streams))  # 2 * sigmoid(0) = exactly 1
+            b_res = torch.full((n_streams, n_streams), -4.0)
+            b_res.fill_diagonal_(4.0)                            # after Sinkhorn: 0.999 on the diagonal
+            self.b_res = nn.Parameter(b_res)
+        else:
+            raise ValueError(f"unknown mode {mode}")
+
+    def mappings(self):
+        """Turn the stored numbers into H_pre, H_post, H_res for the current mode."""
+        if self.mode == "mhc":
+            # mHC Eq. 8: sigmoid keeps H_pre in 0..1, 2*sigmoid keeps H_post in 0..2,
+            # Sinkhorn makes H_res doubly stochastic
+            return torch.sigmoid(self.b_pre), 2 * torch.sigmoid(self.b_post), sinkhorn_knopp(self.b_res)
+        # residual and HC use the numbers as they are (HC: no constraint at all)
+        return self.b_pre, self.b_post, self.b_res
+
+    def forward(self, streams, block):
+        """streams: list of n tensors (B, C, H, W). Runs the block and returns the n new streams."""
+        H_pre, H_post, H_res = self.mappings()
+        n = len(streams)
+
+        # read: the block input is a weighted sum of the streams
+        block_input = 0
+        for k in range(n):
+            block_input = block_input + H_pre[k] * streams[k]
+
+        block_output = block(block_input)
+
+        # write: each new stream mixes the old streams and adds its share of the block output
+        new_streams = []
+        for i in range(n):
+            new_stream = H_post[i] * block_output
+            for j in range(n):
+                new_stream = new_stream + H_res[i, j] * streams[j]
+            new_streams.append(new_stream)
+        return new_streams
+
+
+class Block(nn.Module):
+    """The layer function F: pre-activation block (He et al. 2016b), same width in and out.
+
+    F(x) = conv(ReLU(BN(conv(ReLU(BN(x)))))). Nothing is applied on the residual path itself.
+    """
+
+    def __init__(self, width):
+        super().__init__()
+        self.bn1 = nn.BatchNorm2d(width)
+        self.conv1 = nn.Conv2d(width, width, kernel_size=3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(width)
+        self.conv2 = nn.Conv2d(width, width, kernel_size=3, padding=1, bias=False)
+
+    def forward(self, x):
+        x = self.conv1(F.relu(self.bn1(x)))
+        x = self.conv2(F.relu(self.bn2(x)))
+        return x
+
+
+class Net(nn.Module):
+    """Same-width CNN: stem -> copy into n streams -> n_blocks blocks -> sum streams -> classifier.
+
+    mode: "residual" (n = 1), "hc" or "mhc" (n = n_streams). Everything else is identical.
+    """
+
+    def __init__(self, mode, n_blocks=32, width=64, n_streams=4, n_classes=100):
+        super().__init__()
+        # the plain residual network has a single stream
+        self.n_streams = 1 if mode == "residual" else n_streams
+        # stem: 32x32 image -> width channels at 16x16
+        self.stem = nn.Conv2d(3, width, kernel_size=3, stride=2, padding=1, bias=False)
+        self.blocks = nn.ModuleList([Block(width) for _ in range(n_blocks)])
+        # one connection per block; layer_index decides which stream the block reads at the start
+        self.connections = nn.ModuleList(
+            [HyperConnection(mode, self.n_streams, layer_index) for layer_index in range(n_blocks)]
+        )
+        self.final_bn = nn.BatchNorm2d(width)
+        self.head = nn.Linear(width, n_classes)
+
+        # He initialisation for the convolutions, as in the ResNet paper
+        for module in self.modules():
+            if isinstance(module, nn.Conv2d):
+                nn.init.kaiming_normal_(module.weight, nonlinearity="relu")
+
+    def forward(self, images):
+        x = self.stem(images)
+        # HC §2.1: copy the stem output into n streams
+        streams = [x] * self.n_streams
+        for block, connection in zip(self.blocks, self.connections):
+            streams = connection(streams, block)
+        # HC §2.1: sum the streams back into one tensor
+        x = sum(streams)
+        # final norm + classifier: BN -> ReLU -> average over the 16x16 positions -> linear
+        x = F.relu(self.final_bn(x))
+        x = x.mean(dim=(2, 3))
+        return self.head(x)
+
+    def residual_matrices(self):
+        """The current H_res of every block, in layer order (for the Amax gain)."""
+        matrices = []
+        for connection in self.connections:
+            H_pre, H_post, H_res = connection.mappings()
+            matrices.append(H_res.detach().float().cpu())
+        return matrices
