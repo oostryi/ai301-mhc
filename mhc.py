@@ -454,10 +454,12 @@ class Classifier(pl.LightningModule):
         return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
 
 
-def train_model(mode, n_blocks, epochs, checkpoint_path, group, data_dir="data", num_workers=2, seed=0):
+def train_model(mode, n_blocks, epochs, checkpoint_path, group, data_dir="data", num_workers=2, seed=0,
+                precision="bf16-mixed"):
     """Train one model, test it once, save the checkpoint. Returns seconds per epoch.
 
     Logs to W&B project AI301_mHC as run "<group>-<mode>" (group: "trial" or "main").
+    precision: "bf16-mixed" as in the paper (L4 / A100), "16-mixed" on a T4; on CPU always 32-bit.
     """
     # same seed for every mode: identical conv weights and identical batch order
     pl.seed_everything(seed)
@@ -467,7 +469,7 @@ def train_model(mode, n_blocks, epochs, checkpoint_path, group, data_dir="data",
     logger = WandbLogger(project="AI301_mHC", name=f"{group}-{mode}", group=group)
     trainer = pl.Trainer(
         max_epochs=epochs,
-        precision="bf16-mixed" if torch.cuda.is_available() else "32-true",  # bf16 as in mHC Eq. 11
+        precision=precision if torch.cuda.is_available() else "32-true",  # bf16 as in mHC Eq. 11, if the GPU has it
         logger=logger,
         log_every_n_steps=50,
         enable_checkpointing=False,  # we save the final model ourselves below
