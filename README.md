@@ -16,8 +16,8 @@ My own implementation of **mHC: Manifold-Constrained Hyper-Connections** (DeepSe
 
 ## How to run
 
-1. Open [`train.ipynb` in Colab](https://colab.research.google.com/github/your-github-username/ai301-mhc/blob/main/train.ipynb) with an L4 GPU. Mount Drive from the sidebar and add the `WANDB_API_KEY` secret. Run the trial, then the real runs.
-2. Open [`results.ipynb` in Colab](https://colab.research.google.com/github/your-github-username/ai301-mhc/blob/main/results.ipynb). It needs no GPU.
+1. Open [`train.ipynb` in Colab](https://colab.research.google.com/github/oostryi/ai301-mhc/blob/main/train.ipynb) with an L4 GPU. Mount Drive from the sidebar and add the `WANDB_API_KEY` secret. Run the trial, then the real runs.
+2. Open [`results.ipynb` in Colab](https://colab.research.google.com/github/oostryi/ai301-mhc/blob/main/results.ipynb). It needs no GPU.
 
 ## Results
 
