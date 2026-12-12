@@ -5,9 +5,14 @@ Sources, in this order (see PLAN.md):
   2. HC paper, arXiv:2409.19606
   3. ResNet paper (He et al. 2016) for the CIFAR data setup
 """
+import time
+
+import lightning.pytorch as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import wandb
+from lightning.pytorch.loggers import WandbLogger
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
@@ -169,6 +174,34 @@ def amax_gain(matrix):
     return forward_gain.item(), backward_gain.item()
 
 
+def gains_by_depth(matrices):
+    """Amax gain of the residual path up to / from every layer, like mHC Fig. 3b and 7b.
+
+    forward_gains[l]  = forward gain of H_l ... H_1   (signal from the first layer up to layer l)
+    backward_gains[l] = backward gain of H_L ... H_l  (gradient from the last layer back to layer l)
+    """
+    forward_gains = []
+    backward_gains = []
+    for layer in range(len(matrices)):
+        # layers 1..l for the forward signal
+        forward_gain, _ = amax_gain(chain_product(matrices[:layer + 1]))
+        # layers l..L for the backward gradient
+        _, backward_gain = amax_gain(chain_product(matrices[layer:]))
+        forward_gains.append(forward_gain)
+        backward_gains.append(backward_gain)
+    return forward_gains, backward_gains
+
+
+def sinkhorn_errors(matrices):
+    """How far the matrices are from doubly stochastic: largest |row sum - 1| and |column sum - 1|."""
+    row_error = 0.0
+    column_error = 0.0
+    for matrix in matrices:
+        row_error = max(row_error, (matrix.sum(dim=1) - 1).abs().max().item())
+        column_error = max(column_error, (matrix.sum(dim=0) - 1).abs().max().item())
+    return row_error, column_error
+
+
 # ---------------------------------------------------------------- model
 
 class HyperConnection(nn.Module):
@@ -305,3 +338,148 @@ class Net(nn.Module):
             H_pre, H_post, H_res = connection.mappings()
             matrices.append(H_res.detach().float().cpu())
         return matrices
+
+
+# ---------------------------------------------------------------- training
+
+def learning_rate_factor(step, total_steps):
+    """Multiplier for the base learning rate at a given step (mHC Table 5 schedule).
+
+    Linear warmup over the first 2000/30000 = 6.7% of steps, then 1,
+    then 0.316 after 80% of training and 0.1 after 90%.
+    """
+    warmup_steps = max(1, int(total_steps * 2000 / 30000))
+    if step < warmup_steps:
+        # grow from almost 0 up to 1
+        return (step + 1) / warmup_steps
+    if step < 0.8 * total_steps:
+        return 1.0
+    if step < 0.9 * total_steps:
+        return 0.316
+    return 0.1
+
+
+class Classifier(pl.LightningModule):
+    """Lightning wrapper around Net: loss, accuracy, logging and the optimiser (like lab 2's PetClassifier)."""
+
+    def __init__(self, mode, n_blocks=32, width=64, n_streams=4, lr=8.6e-4, weight_decay=0.1):
+        super().__init__()
+        # stores the arguments in the checkpoint, so load_from_checkpoint can rebuild the model
+        self.save_hyperparameters()
+        self.mode = mode
+        self.net = Net(mode, n_blocks, width, n_streams)
+
+    def forward(self, images):
+        return self.net(images)
+
+    def shared_step(self, batch, stage):
+        """Loss and accuracy for one batch; stage is "train", "val" or "test"."""
+        images, labels = batch
+        logits = self(images)
+        loss = F.cross_entropy(logits, labels)
+        # share of images whose highest score is the right class
+        accuracy = (logits.argmax(dim=1) == labels).float().mean()
+        self.log(f"{stage}_loss", loss, on_step=(stage == "train"), on_epoch=True, prog_bar=True)
+        self.log(f"{stage}_acc", accuracy, on_epoch=True, prog_bar=True)
+        return loss
+
+    def training_step(self, batch, batch_idx):
+        return self.shared_step(batch, "train")
+
+    def validation_step(self, batch, batch_idx):
+        self.shared_step(batch, "val")
+
+    def test_step(self, batch, batch_idx):
+        self.shared_step(batch, "test")
+
+    def on_before_optimizer_step(self, optimizer):
+        """Every 50 steps: gradient norm per block (as in lab 2), and the Amax gain of H_res.
+
+        Sent straight to the logger: self.log would only keep values at Lightning's own
+        logging steps, which do not line up with ours.
+        """
+        if self.global_step % 50 != 0 or self.logger is None:
+            return
+        metrics = {}
+
+        # gradient flow: average gradient norm over each block's parameters
+        for index, block in enumerate(self.net.blocks):
+            norms = [p.grad.norm() for p in block.parameters() if p.grad is not None]
+            metrics[f"grad_flow/block_{index:02d}"] = torch.stack(norms).mean().item()
+        # total gradient norm of the whole network (the paper's Fig. 2b)
+        all_norms = [p.grad.norm() for p in self.parameters() if p.grad is not None]
+        metrics["grad_norm_total"] = torch.stack(all_norms).norm().item()
+
+        # the plain residual network has no H_res to measure
+        if self.mode != "residual":
+            matrices = self.net.residual_matrices()
+            # gain of the whole residual path through all blocks (mHC Fig. 3b / 7b)
+            forward_gain, backward_gain = amax_gain(chain_product(matrices))
+            metrics["amax/forward"] = forward_gain
+            metrics["amax/backward"] = backward_gain
+        if self.mode == "mhc":
+            # Sinkhorn check: rows should be exactly 1, columns close to 1
+            row_error, column_error = sinkhorn_errors(matrices)
+            metrics["sinkhorn/row_error"] = row_error
+            metrics["sinkhorn/column_error"] = column_error
+
+        self.logger.log_metrics(metrics, step=self.global_step)
+
+    def configure_optimizers(self):
+        """AdamW and the step schedule from mHC Table 5; no weight decay on the H numbers (HC §4)."""
+        h_parameters = []
+        other_parameters = []
+        for name, parameter in self.named_parameters():
+            # b_pre, b_post, b_res are the static H numbers
+            if name.split(".")[-1] in ("b_pre", "b_post", "b_res"):
+                h_parameters.append(parameter)
+            else:
+                other_parameters.append(parameter)
+
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": other_parameters, "weight_decay": self.hparams.weight_decay},
+                {"params": h_parameters, "weight_decay": 0.0},
+            ],
+            lr=self.hparams.lr,
+            betas=(0.9, 0.95),
+            eps=1e-20,
+        )
+        # total number of optimiser steps in this run, known once the trainer has the data
+        total_steps = self.trainer.estimated_stepping_batches
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda step: learning_rate_factor(step, total_steps)
+        )
+        # "step": update the learning rate after every batch, not every epoch
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+
+
+def train_model(mode, n_blocks, epochs, checkpoint_path, group, data_dir="data", num_workers=2, seed=0):
+    """Train one model, test it once, save the checkpoint. Returns seconds per epoch.
+
+    Logs to W&B project AI301_mHC as run "<group>-<mode>" (group: "trial" or "main").
+    """
+    # same seed for every mode: identical conv weights and identical batch order
+    pl.seed_everything(seed)
+    train_loader, val_loader, test_loader = make_loaders(data_dir, num_workers=num_workers, seed=seed)
+    model = Classifier(mode, n_blocks=n_blocks)
+
+    logger = WandbLogger(project="AI301_mHC", name=f"{group}-{mode}", group=group)
+    trainer = pl.Trainer(
+        max_epochs=epochs,
+        precision="bf16-mixed" if torch.cuda.is_available() else "32-true",  # bf16 as in mHC Eq. 11
+        logger=logger,
+        log_every_n_steps=50,
+        enable_checkpointing=False,  # we save the final model ourselves below
+    )
+
+    start = time.time()
+    trainer.fit(model, train_loader, val_loader)
+    seconds_per_epoch = (time.time() - start) / epochs
+
+    # the test set is used exactly once, on the final model
+    trainer.test(model, test_loader)
+    trainer.save_checkpoint(checkpoint_path)
+    # close this W&B run so the next mode starts a new one
+    wandb.finish()
+    return seconds_per_epoch
