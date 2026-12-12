@@ -118,3 +118,51 @@ def adversarial_auc(train_images, test_images, n_per_set=10000, seed=0):
     folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
     scores = cross_val_score(model, features, labels, cv=folds, scoring="roc_auc")
     return scores.mean(), scores.std()
+
+
+# ---------------------------------------------------------------- mHC math
+
+def sinkhorn_knopp(logits, iterations=20):
+    """Turn any n x n matrix into a (nearly) doubly stochastic one: entries >= 0, rows and columns sum to 1.
+
+    mHC Eq. 9: start from exp(logits), then repeat "normalise columns, then rows".
+    The paper uses 20 iterations (Table 5). The last step is a row step,
+    so rows sum to exactly 1 and columns only approximately.
+    """
+    # exp makes every entry positive
+    matrix = torch.exp(logits)
+    for _ in range(iterations):
+        # divide each column by its sum, so every column sums to 1
+        matrix = matrix / matrix.sum(dim=0, keepdim=True)
+        # divide each row by its sum, so every row sums to 1
+        matrix = matrix / matrix.sum(dim=1, keepdim=True)
+    return matrix
+
+
+def chain_product(matrices):
+    """Multiply the residual matrices of consecutive layers into one.
+
+    matrices: list [H_1, H_2, ..., H_L] in layer order.
+    Returns H_L @ ... @ H_2 @ H_1, the mapping a signal goes through on the residual path
+    from the first layer to the last (mHC §3.1).
+    """
+    # start from the identity: "no layers yet" changes nothing
+    product = torch.eye(matrices[0].shape[0])
+    for matrix in matrices:
+        # each new layer acts on what the earlier layers produced, so it goes on the left
+        product = matrix @ product
+    return product
+
+
+def amax_gain(matrix):
+    """Amax Gain Magnitude of a residual matrix (mHC §3.1).
+
+    forward gain  = the largest absolute value of a row sum (how much a signal can grow going forward)
+    backward gain = the largest absolute value of a column sum (how much a gradient can grow going back)
+    Both are 1 for the identity and for any doubly stochastic matrix.
+    """
+    # sum each row, take absolute values, keep the largest
+    forward_gain = matrix.sum(dim=1).abs().max()
+    # same for the columns
+    backward_gain = matrix.sum(dim=0).abs().max()
+    return forward_gain.item(), backward_gain.item()
