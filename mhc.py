@@ -6,6 +6,11 @@ Sources, in this order (see PLAN.md):
   3. ResNet paper (He et al. 2016) for the CIFAR data setup
 """
 import torch
+import torch.nn.functional as F
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
@@ -72,3 +77,44 @@ def make_loaders(data_dir="data", batch_size=128, n_val=5000, seed=0, num_worker
     val_loader = DataLoader(val_set, batch_size=batch_size, num_workers=num_workers)
     test_loader = DataLoader(test_set, batch_size=batch_size, num_workers=num_workers)
     return train_loader, val_loader, test_loader
+
+
+# ---------------------------------------------------------------- adversarial validation
+
+def small_pixel_features(images, size=8):
+    """Shrink each image to size x size pixels and flatten it into one row of numbers.
+
+    images: uint8 array (N, 32, 32, 3). Returns a float tensor (N, size * size * 3).
+    A simple, fixed description of an image, enough to spot differences in colour and layout.
+    """
+    # (N, 32, 32, 3) -> (N, 3, 32, 32), the channel-first order torch expects
+    pixels = torch.tensor(images, dtype=torch.float32).permute(0, 3, 1, 2) / 255
+    # average each 4x4 patch, so 32x32 becomes 8x8
+    small = F.adaptive_avg_pool2d(pixels, size)
+    # one row of 8 * 8 * 3 = 192 numbers per image
+    return small.flatten(start_dim=1)
+
+
+def adversarial_auc(train_images, test_images, n_per_set=10000, seed=0):
+    """Adversarial validation: can a classifier tell training images from test images?
+
+    Labels train = 0 and test = 1, trains logistic regression with 5-fold cross-validation,
+    and returns the mean and std of the ROC AUC over the folds.
+    AUC about 0.5 means the two sets look alike; well above 0.5 means they differ.
+    """
+    # the same number of images from each set, so 0.5 is the "can't tell" level
+    generator = torch.Generator().manual_seed(seed)
+    chosen = torch.randperm(len(train_images), generator=generator)[:n_per_set]
+    train_features = small_pixel_features(train_images[chosen.numpy()])
+    test_features = small_pixel_features(test_images[:n_per_set])
+
+    # stack both sets into one table, with label 0 for train and 1 for test
+    features = torch.cat([train_features, test_features]).numpy()
+    labels = [0] * len(train_features) + [1] * len(test_features)
+
+    # scale every feature to mean 0 / std 1, then a plain logistic regression
+    model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+    # 5 folds, each keeps the 50/50 balance of train and test images
+    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+    scores = cross_val_score(model, features, labels, cv=folds, scoring="roc_auc")
+    return scores.mean(), scores.std()
