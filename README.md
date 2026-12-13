@@ -11,8 +11,6 @@ My own implementation of **mHC: Manifold-Constrained Hyper-Connections** (DeepSe
 | `mhc.py` | all the code: data, Sinkhorn–Knopp, Amax gain, HC/mHC connection, network, Lightning module, training |
 | `train.ipynb` | Colab GPU: data look, adversarial validation, trial run, the 3 real runs (checkpoints to Drive, metrics to W&B) |
 | `results.ipynb` | Colab CPU: loads checkpoints and W&B history, then plots and the results table |
-| `DECISIONS.md` | every component: what / why / result, and which paper it comes from |
-| `PLAN.md` | the plan, and why each choice was made |
 
 ## How to run
 
@@ -21,4 +19,16 @@ My own implementation of **mHC: Manifold-Constrained Hyper-Connections** (DeepSe
 
 ## Results
 
-Pending.
+32 blocks, 30 epochs, one seed (0) per mode, L4 GPU with bf16. All numbers and plots are in `results.ipynb`; the training curves are in W&B: [osstryi-kyiv-school-of-economics/AI301_mHC](https://forge.coreweave.com/wandb/osstryi-kyiv-school-of-economics/AI301_mHC) (group `main`).
+
+| Mode | Val acc | Test acc | Parameters | Final gain, forward | Final gain, backward |
+|---|---|---|---|---|---|
+| residual | 60.76% | 62.44% | 2,375,844 | — | — |
+| HC | 63.80% | 64.02% | 2,376,612 | 1.01 | 0.25 |
+| mHC | 61.34% | 62.45% | 2,376,612 | 1.00 | 1.03 |
+
+"Final gain" is the Amax gain of the product of all 32 `H_res` after training (1 = the residual path neither grows nor shrinks the signal).
+
+- **Stability (the paper's main claim): confirmed.** HC's gain drifts during training: forward it drops to about 0.3, rises to about 5–6 around step 2,500 and only comes back to about 1 at the end; backward it falls to about 0.25 and stays there. mHC stays at 1 for the whole run. Sinkhorn check: mHC rows sum to 1 (error 1e-7), columns to within 0.007.
+- **Gradients:** the total gradient norm is about the same for all three. By block, residual and mHC fall smoothly with depth; HC's rises again in the last 16 blocks.
+- **Accuracy: HC is best here, mHC equals the residual net.** HC is 1.6 pp ahead on the test set, above the ~1 pp we treat as noise, but this is one seed. The paper's accuracy gain over HC comes from 27B models, where HC's drift causes loss spikes; in our 2.4M-parameter CNN the drift did not hurt accuracy, and mHC's constraint did not help it.

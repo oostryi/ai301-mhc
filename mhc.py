@@ -1,6 +1,6 @@
 """All code for the residual / HC / mHC comparison (AI301 bonus).
 
-Sources, in this order (see PLAN.md):
+Sources, in this order:
   1. mHC paper, arXiv:2512.24880
   2. HC paper, arXiv:2409.19606
   3. ResNet paper (He et al. 2016) for the CIFAR data setup
